@@ -1,3 +1,5 @@
+import type { Part } from './data'
+
 export type Filling = 'yes' | 'no'
 
 export interface Answer {
@@ -42,6 +44,40 @@ export interface Call {
   answers: Answers
   closing: Closing
   sentAt?: string
+  /** Database id of the earlier call this follow-up updates. The earlier call is left unchanged. */
+  followUpOf?: string
+  /** The survey session this call was made in. Missing on calls saved before sessions existed. */
+  session?: SessionRef
+  /** The questions asked in this call. Missing on older calls, which used the original fixed parts. */
+  parts?: Part[]
+}
+
+export interface SessionRef {
+  id: string
+  name: string
+}
+
+/** A running session the signed-in user can submit surveys in, with its visible questions. */
+export interface ActiveSession extends SessionRef {
+  parts: Part[]
+  /** The one state this session is for, or null for an All-India session. */
+  state: string | null
+}
+
+/** The earlier survey a follow-up starts from. */
+export interface FollowUpSource {
+  id: string
+  hospital: string
+  calledAt: string | null
+  percent: number
+}
+
+/** The latest submitted survey for a hospital, used to start a follow-up. */
+export interface PreviousCall extends FollowUpSource {
+  rating: Rating
+  details: Pick<Details, 'spokeTo' | 'designation' | 'phone'>
+  answers: Answers
+  closing: Pick<Closing, 'responsible' | 'helpNeeded' | 'helpFor'>
 }
 
 export interface Draft {
@@ -49,6 +85,9 @@ export interface Draft {
   details: Details
   answers: Answers
   closing: Closing
+  followUpOf?: FollowUpSource | null
+  session?: SessionRef | null
+  parts?: Part[]
 }
 
 export interface UserPermissions {
@@ -56,6 +95,8 @@ export interface UserPermissions {
   can_view_reports: boolean
   can_export: boolean
   can_manage_users: boolean
+  /** States this user works in. Empty means all states (a super admin when they can manage users). */
+  states: string[]
 }
 
 export interface UserPermissionRow extends UserPermissions {

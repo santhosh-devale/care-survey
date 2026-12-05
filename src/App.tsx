@@ -5,21 +5,24 @@ import Home from './Home'
 import { load, save } from './lib'
 import Login from './Login'
 import { supabase, supabaseConfigured } from './supabase'
+import { fetchActiveSessions } from './sessionData'
 import Survey from './Survey'
-import { syncCall } from './sync'
-import type { Call, CallerRole, Draft, SyncTarget, UserPermissions } from './types'
+import { fetchPreviousCall, syncCall } from './sync'
+import type { ActiveSession, Call, CallerRole, Draft, SyncTarget, UserPermissions } from './types'
 import { Shell } from './ui'
 
 const Reports = lazy(() => import('./Reports'))
 const UserAccess = lazy(() => import('./UserAccess'))
+const SessionAdmin = lazy(() => import('./SessionAdmin'))
 
-type Screen = 'home' | 'survey' | 'history' | 'reports' | 'users'
+type Screen = 'home' | 'survey' | 'history' | 'reports' | 'users' | 'sessions'
 
 const NO_PERMISSIONS: UserPermissions = {
   can_submit_surveys: false,
   can_view_reports: false,
   can_export: false,
   can_manage_users: false,
+  states: [],
 }
 
 const LOCAL_PERMISSIONS: UserPermissions = {
@@ -56,6 +59,9 @@ export default function App() {
   const [permissionUserId, setPermissionUserId] = useState<string | null>(null)
   const [permissionError, setPermissionError] = useState('')
   const [permissionRevision, setPermissionRevision] = useState(0)
+  const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([])
+  const [sessionsError, setSessionsError] = useState('')
+  const [surveySession, setSurveySession] = useState<ActiveSession | null>(null)
 
   useEffect(() => save(K.calls, calls), [calls])
   useEffect(() => save(K.draft, draft), [draft])
@@ -79,7 +85,7 @@ export default function App() {
     let active = true
     void supabase
       .from('user_permissions')
-      .select('can_submit_surveys, can_view_reports, can_export, can_manage_users')
+      .select('can_submit_surveys, can_view_reports, can_export, can_manage_users, states')
       .eq('user_id', userId)
       .maybeSingle()
       .then(({ data, error }) => {
@@ -89,7 +95,7 @@ export default function App() {
           setPermissions(null)
         } else {
           setPermissionError('')
-          setPermissions(data ?? NO_PERMISSIONS)
+          setPermissions(data ? { ...data, states: data.states ?? [] } : NO_PERMISSIONS)
         }
         setPermissionUserId(userId)
       })
@@ -98,6 +104,28 @@ export default function App() {
       active = false
     }
   }, [userId, permissionRevision])
+
+  // Running survey sessions this user may submit in. Reloaded each time Home is shown,
+  // so a session the admin just started or ended shows up without signing in again.
+  const canSubmit = !!permissions?.can_submit_surveys
+  const isAdmin = !!permissions?.can_manage_users
+  const onHome = screen === 'home'
+  useEffect(() => {
+    if (!supabaseConfigured || !userId || !canSubmit || !onHome) return
+    let active = true
+    fetchActiveSessions(userId, isAdmin)
+      .then((list) => {
+        if (!active) return
+        setActiveSessions(list)
+        setSessionsError('')
+      })
+      .catch((e: unknown) => {
+        if (active) setSessionsError(e instanceof Error ? e.message : 'could not load survey sessions')
+      })
+    return () => {
+      active = false
+    }
+  }, [userId, canSubmit, isAdmin, onHome])
 
   // An untouched first screen is not worth keeping as a "call in progress".
   const onDraft = useCallback((d: Draft | null) => {
@@ -110,8 +138,9 @@ export default function App() {
     setDraft(untouched ? null : d)
   }, [])
 
-  const startNew = () => {
+  const startNew = (session: ActiveSession | null) => {
     if (draft && !window.confirm('Discard the call in progress and start a new one?')) return
+    setSurveySession(session)
     setDraft(null)
     setResume(false)
     setSurveyKey((k) => k + 1)
@@ -131,7 +160,17 @@ export default function App() {
   const target: SyncTarget | null = supabaseConfigured
     ? access.can_submit_surveys ? 'database' : null
     : sheetUrl ? 'sheet' : null
-  const onSync = useCallback((c: Call) => syncCall(c, sheetUrl), [sheetUrl])
+  // Calls saved before sessions existed have no session: send them into the running session
+  // whose questions they answered.
+  const onSync = useCallback(
+    (c: Call) => {
+      if (!supabaseConfigured || c.session) return syncCall(c, sheetUrl)
+      const keys = Object.keys(c.answers)
+      const match = activeSessions.find((s) => keys.every((key) => s.parts.some((p) => p.id === key)))
+      return syncCall(match ? { ...c, session: { id: match.id, name: match.name }, parts: match.parts } : c, sheetUrl)
+    },
+    [sheetUrl, activeSessions],
+  )
   const noSyncHint = 'Add your Google Sheet link in Settings to send calls automatically.'
 
   if (supabaseConfigured && (!authReady || (!!session && permissionUserId !== session.user.id))) {
@@ -178,7 +217,7 @@ export default function App() {
   }
 
   return (
-    <Shell wide={screen === 'home' || screen === 'survey' || screen === 'reports' || screen === 'users'}>
+    <Shell wide={screen !== 'history'}>
       {screen === 'home' && (
         <Home
           calls={calls}
@@ -186,12 +225,20 @@ export default function App() {
           sheetUrl={sheetUrl}
           caller={caller}
           email={session?.user.email ?? null}
+          states={access.states}
           canSubmitSurveys={access.can_submit_surveys}
           canViewReports={access.can_view_reports}
           canExport={access.can_export}
           canManageUsers={access.can_manage_users}
+          sessions={activeSessions}
+          sessionsError={sessionsError}
           onStart={startNew}
+          onManageSessions={() => setScreen('sessions')}
           onResume={() => {
+            const fromDraft = draft?.session && draft.parts?.length
+              ? { ...draft.session, parts: draft.parts, state: activeSessions.find((s) => s.id === draft.session?.id)?.state ?? null }
+              : null
+            setSurveySession(fromDraft ?? (supabaseConfigured ? activeSessions[0] ?? null : null))
             setResume(true)
             setSurveyKey((k) => k + 1)
             setScreen('survey')
@@ -210,9 +257,12 @@ export default function App() {
         <Survey
           key={surveyKey}
           draft={resume ? draft : null}
+          session={surveySession}
+          allowedStates={surveySession?.state ? [surveySession.state] : access.states.length ? access.states : null}
           caller={caller}
           target={target}
           onSync={onSync}
+          findPrevious={target === 'database' ? fetchPreviousCall : undefined}
           noSyncHint={noSyncHint}
           onDraft={onDraft}
           onSave={onSave}
@@ -244,11 +294,17 @@ export default function App() {
         <Suspense fallback={<p className="m-auto p-6 text-sm text-slate-500">Loading user access…</p>}>
           <UserAccess
             onBack={() => setScreen('home')}
+            myStates={access.states}
             onPermissionsChanged={() => {
               setPermissionUserId(null)
               setPermissionRevision((revision) => revision + 1)
             }}
           />
+        </Suspense>
+      )}
+      {screen === 'sessions' && access.can_manage_users && (
+        <Suspense fallback={<p className="m-auto p-6 text-sm text-slate-500">Loading survey sessions…</p>}>
+          <SessionAdmin onBack={() => setScreen('home')} myStates={access.states} />
         </Suspense>
       )}
       {screen === 'reports' && !access.can_view_reports && !access.can_export && (

@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { fmtDate, score } from './lib'
+import { PARTS } from './data'
+import { callParts, fmtDate, score } from './lib'
 import { supabaseConfigured } from './supabase'
-import type { Call, CallerRole, Draft } from './types'
+import type { ActiveSession, Call, CallerRole, Draft } from './types'
 import { btnGhost, Card, Field, inputCls, RatingBadge, Segmented } from './ui'
 
 interface Props {
@@ -11,11 +12,17 @@ interface Props {
   caller: { name: string; role: CallerRole }
   /** Signed-in account, or null when the app runs without Supabase. */
   email: string | null
+  /** The user's states; empty means all states. */
+  states: string[]
   canSubmitSurveys: boolean
   canViewReports: boolean
   canExport: boolean
   canManageUsers: boolean
-  onStart: () => void
+  /** Running sessions this user can submit in (shared-database mode only). */
+  sessions: ActiveSession[]
+  sessionsError: string
+  onStart: (session: ActiveSession | null) => void
+  onManageSessions: () => void
   onResume: () => void
   onHistory: () => void
   onReports: () => void
@@ -30,11 +37,15 @@ export default function Home({
   sheetUrl,
   caller,
   email,
+  states,
   canSubmitSurveys,
   canViewReports,
   canExport,
   canManageUsers,
+  sessions,
+  sessionsError,
   onStart,
+  onManageSessions,
   onResume,
   onHistory,
   onReports,
@@ -48,7 +59,7 @@ export default function Home({
   const [role, setRole] = useState<CallerRole>(caller.role)
   const [saved, setSaved] = useState(false)
 
-  const ratings = calls.map((c) => score(c.answers).rating)
+  const ratings = calls.map((c) => score(c.answers, callParts(c)).rating)
   const count = (r: string) => ratings.filter((x) => x === r).length
   const hospitals = new Set(calls.map((c) => c.details.hospital.trim().toLowerCase())).size
   const urlLooksWrong = url.trim() !== '' && !url.trim().startsWith('https://script.google.com/')
@@ -74,6 +85,11 @@ export default function Home({
             className="h-6 w-16 shrink-0 object-contain sm:h-8 sm:w-auto"
           />
           {email && <span className="hidden max-w-64 truncate rounded-full bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-600 sm:inline">{email}</span>}
+          {email && (canManageUsers || states.length > 0) && (
+            <span className={`hidden max-w-72 truncate rounded-full px-3 py-1.5 text-xs font-semibold sm:inline ${canManageUsers && !states.length ? 'bg-violet-100 text-violet-800' : 'bg-sky-100 text-sky-800'}`}>
+              {canManageUsers ? (states.length ? `State admin · ${states.join(', ')}` : 'Super admin') : states.join(', ')}
+            </span>
+          )}
           {supabaseConfigured && email && (
             <button type="button" className="rounded-lg px-3 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-rose-700" onClick={onSignOut}>
               Sign out
@@ -99,59 +115,104 @@ export default function Home({
           </div>
         </section>
 
-        <section className="grid gap-4 lg:grid-cols-3">
-        {canSubmitSurveys && draft && (
-          <Card className="flex flex-col justify-between gap-4 border-amber-200 bg-amber-50 lg:col-span-3 lg:flex-row lg:items-center">
-            <div className="flex items-start gap-3">
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-lg text-amber-800">↗</span>
-              <div>
-                <p className="font-semibold text-amber-950">Survey in progress</p>
-                <p className="mt-1 text-sm text-amber-800">
-                  {draft.details.hospital || 'Hospital not entered yet'} · Part {Math.min(Math.max(draft.step, 1), 16)} of 16
-                </p>
-              </div>
-            </div>
-            <button type="button" className="rounded-xl bg-amber-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-amber-800" onClick={onResume}>
-              Continue survey <span aria-hidden="true">→</span>
-            </button>
-          </Card>
+        {supabaseConfigured && (canViewReports || canExport || canManageUsers) && (
+          <section className="hidden gap-4 lg:grid lg:grid-cols-3">
+            {(canViewReports || canExport) && (
+              <button type="button" className="flex min-h-40 flex-col items-start justify-between rounded-2xl bg-linear-to-br from-sky-600 to-blue-900 p-5 text-left text-white shadow-lg shadow-blue-950/10 transition hover:-translate-y-0.5 hover:shadow-xl focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-sky-200" onClick={onReports}>
+                <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 text-xl">▥</span>
+                <span>
+                  <span className="block text-lg font-bold">{canViewReports ? 'Analytics dashboard' : 'Export survey data'}</span>
+                  <span className="mt-1 block text-sm text-sky-100">{canViewReports ? 'Find trends and hospitals needing support' : 'Download filtered survey records'}</span>
+                </span>
+                <span className="text-sm font-semibold text-sky-100">Open dashboard <span aria-hidden="true">→</span></span>
+              </button>
+            )}
+
+            {canManageUsers && (
+              <button type="button" className="flex min-h-40 flex-col items-start justify-between rounded-2xl bg-linear-to-br from-amber-500 to-orange-700 p-5 text-left text-white shadow-lg shadow-orange-950/10 transition hover:-translate-y-0.5 hover:shadow-xl focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-amber-200" onClick={onManageSessions}>
+                <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/20 text-xl">☰</span>
+                <span>
+                  <span className="block text-lg font-bold">Survey sessions</span>
+                  <span className="mt-1 block text-sm text-amber-50">Start or end sessions, edit questions, assign users</span>
+                </span>
+                <span className="text-sm font-semibold text-amber-50">Manage sessions <span aria-hidden="true">→</span></span>
+              </button>
+            )}
+
+            {canManageUsers && (
+              <button type="button" className="flex min-h-40 flex-col items-start justify-between rounded-2xl bg-linear-to-br from-violet-600 to-indigo-900 p-5 text-left text-white shadow-lg shadow-indigo-950/10 transition hover:-translate-y-0.5 hover:shadow-xl focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-violet-200" onClick={onManageUsers}>
+                <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 text-xl">♙</span>
+                <span>
+                  <span className="block text-lg font-bold">Team access</span>
+                  <span className="mt-1 block text-sm text-violet-100">Set permissions for survey users</span>
+                </span>
+                <span className="text-sm font-semibold text-violet-100">Manage team <span aria-hidden="true">→</span></span>
+              </button>
+            )}
+          </section>
         )}
 
-          {canSubmitSurveys && (
-            <button type="button" className="group flex min-h-40 flex-col items-start justify-between rounded-2xl bg-linear-to-br from-emerald-700 to-emerald-950 p-5 text-left text-white shadow-lg shadow-emerald-950/10 transition hover:-translate-y-0.5 hover:from-emerald-800 hover:to-emerald-950 hover:shadow-xl focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-200" onClick={onStart}>
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/15 text-2xl">+</span>
-              <span>
-                <span className="block text-lg font-bold">{draft ? 'Start a new survey' : 'Start hospital survey'}</span>
-                <span className="mt-1 block text-sm text-emerald-100">
-                  {draft ? 'Discard the current draft and begin a new survey' : 'Record the latest ICU forms status'}
-                </span>
-              </span>
-              <span className="text-sm font-semibold text-emerald-100">Begin survey <span aria-hidden="true">→</span></span>
-            </button>
-          )}
+        {canSubmitSurveys && (
+          <section className="space-y-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Start a survey</h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                {supabaseConfigured ? 'Survey sessions open for you' : 'Record the latest ICU forms status'}
+              </p>
+            </div>
 
-          {supabaseConfigured && (canViewReports || canExport) && (
-            <button type="button" className="hidden min-h-40 flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-200 hover:shadow-md focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-100 lg:flex" onClick={onReports}>
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-sky-50 text-xl text-sky-800">▥</span>
-              <span>
-                <span className="block text-lg font-bold text-slate-900">{canViewReports ? 'Analytics dashboard' : 'Export survey data'}</span>
-                <span className="mt-1 block text-sm text-slate-500">{canViewReports ? 'Find trends and hospitals needing support' : 'Download filtered survey records'}</span>
-              </span>
-              <span className="text-sm font-semibold text-emerald-800">Open dashboard <span aria-hidden="true">→</span></span>
-            </button>
-          )}
+            {draft && (
+              <Card className="flex flex-col justify-between gap-3 border-amber-200 bg-amber-50 p-3! sm:flex-row sm:items-center">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-800">↗</span>
+                  <div>
+                    <p className="text-sm font-semibold text-amber-950">Survey in progress</p>
+                    <p className="text-xs text-amber-800">
+                      {draft.details.hospital || 'Hospital not entered yet'}
+                      {draft.session ? ` · ${draft.session.name}` : ''}
+                      {' · '}Part {Math.min(Math.max(draft.step, 1), (draft.parts ?? PARTS).length)} of {(draft.parts ?? PARTS).length}
+                    </p>
+                  </div>
+                </div>
+                <button type="button" className="rounded-lg bg-amber-700 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-amber-800" onClick={onResume}>
+                  Continue survey <span aria-hidden="true">→</span>
+                </button>
+              </Card>
+            )}
 
-          {supabaseConfigured && canManageUsers && (
-            <button type="button" className="hidden min-h-40 flex-col items-start justify-between rounded-2xl border border-slate-200 bg-white p-5 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-200 hover:shadow-md focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-100 lg:flex" onClick={onManageUsers}>
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-violet-50 text-xl text-violet-800">♙</span>
-              <span>
-                <span className="block text-lg font-bold text-slate-900">Team access</span>
-                <span className="mt-1 block text-sm text-slate-500">Set permissions for survey users</span>
-              </span>
-              <span className="text-sm font-semibold text-emerald-800">Manage team <span aria-hidden="true">→</span></span>
-            </button>
-          )}
-        </section>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {(!supabaseConfigured ? [null] : sessions).map((session) => (
+                <button
+                  key={session?.id ?? 'local'}
+                  type="button"
+                  className="group flex items-center gap-3 rounded-xl border border-emerald-200 border-l-4 border-l-emerald-600 bg-white p-3 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-emerald-300 hover:bg-emerald-50 hover:shadow-md focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-100"
+                  onClick={() => onStart(session)}
+                >
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-lg font-bold text-white">+</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-bold text-slate-900">{session ? session.name : draft ? 'Start a new survey' : 'Start hospital survey'}</span>
+                    <span className="block truncate text-xs text-slate-500">
+                      {session ? `${session.parts.length} question${session.parts.length === 1 ? '' : 's'}` : 'CARE forms survey'}
+                      {draft ? ' · discards survey in progress' : ''}
+                    </span>
+                  </span>
+                  <span className="text-sm font-semibold text-emerald-700 transition group-hover:translate-x-0.5" aria-hidden="true">→</span>
+                </button>
+              ))}
+            </div>
+
+            {supabaseConfigured && sessions.length === 0 && (
+              <Card className="p-3!">
+                <p className="text-sm font-semibold text-slate-900">No survey session open for you</p>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  {sessionsError
+                    ? `Could not load survey sessions: ${sessionsError}.`
+                    : 'An admin needs to start a session and assign you to it before you can record surveys.'}
+                </p>
+              </Card>
+            )}
+          </section>
+        )}
 
         {!canSubmitSurveys && !canViewReports && !canExport && !canManageUsers && (
           <Card className="border-amber-200 bg-amber-50">
@@ -221,7 +282,7 @@ export default function Home({
                       </p>
                     </div>
                   </div>
-                  <RatingBadge rating={score(c.answers).rating} />
+                  <RatingBadge rating={score(c.answers, callParts(c)).rating} />
                 </Card>
               ))}
             </div>

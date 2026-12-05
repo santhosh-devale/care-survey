@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { DESIGNATIONS, GROUP_STYLE, PARTS, REASONS, type Part } from './data'
 import { HOSPITALS, locationForHospital, OTHER_HOSPITAL_OPTION } from './hospitals'
 import { INDIAN_STATES_AND_UTS, KARNATAKA_DISTRICTS, KARNATAKA_TALUKS } from './locations'
@@ -12,7 +12,7 @@ import {
   summaryText,
   uid,
 } from './lib'
-import type { Answer, Answers, Call, CallerRole, Closing, Details, Draft, SyncTarget } from './types'
+import type { ActiveSession, Answer, Answers, Call, CallerRole, Closing, Details, Draft, FollowUpSource, PreviousCall, SyncTarget } from './types'
 import {
   btnGhost,
   btnPrimary,
@@ -27,10 +27,16 @@ import {
 
 interface Props {
   draft: Draft | null
+  /** The session this survey belongs to, with its questions. Null in on-device mode (original fixed parts). */
+  session: ActiveSession | null
+  /** States this caller may survey, or null for any state. */
+  allowedStates: string[] | null
   caller: { name: string; role: CallerRole }
   /** Where to send a saved call, or null when there is nowhere to send it right now. */
   target: SyncTarget | null
   onSync: (c: Call) => Promise<void>
+  /** Looks up the hospital's last submitted survey, so a follow-up can start from it. */
+  findPrevious?: (sessionId: string, hospital: string, state: string, district: string) => Promise<PreviousCall | null>
   /** Shown under the Save button when target is null. */
   noSyncHint: string
   onDraft: (d: Draft | null) => void
@@ -42,9 +48,12 @@ interface Props {
 
 export default function Survey({
   draft,
+  session,
+  allowedStates,
   caller,
   target,
   onSync,
+  findPrevious,
   noSyncHint,
   onDraft,
   onSave,
@@ -52,14 +61,19 @@ export default function Survey({
   onHome,
   onNew,
 }: Props) {
-  const total = PARTS.length
+  const stateOptions: readonly string[] = allowedStates?.length ? allowedStates : INDIAN_STATES_AND_UTS
+  const defaultState = stateOptions.includes('Karnataka') ? 'Karnataka' : stateOptions[0]
+  const startState = draft?.details?.state && stateOptions.includes(draft.details.state) ? draft.details.state : defaultState
+  const parts = useMemo(() => (session?.parts.length ? session.parts : PARTS), [session])
+  const sessionRef = useMemo(() => (session ? { id: session.id, name: session.name } : null), [session])
+  const total = parts.length
   const summaryStep = total + 1
 
   const [step, setStep] = useState(draft?.step ?? 0)
   const [details, setDetails] = useState<Details>(() => ({
     ...emptyDetails(caller.name, caller.role),
     ...draft?.details,
-    state: draft?.details?.state || 'Karnataka',
+    state: startState,
     taluk: draft?.details?.taluk ?? '',
   }))
   const [manualHospital, setManualHospital] = useState(
@@ -68,12 +82,12 @@ export default function Survey({
       !(draft.details.state === 'Karnataka' && HOSPITALS.some((hospital) => hospital === draft.details.hospital)),
   )
   const [customDistrict, setCustomDistrict] = useState(() => {
-    const state = draft?.details?.state || 'Karnataka'
+    const state = startState
     const district = draft?.details?.district ?? ''
     return state === 'Karnataka' && !!district && !KARNATAKA_DISTRICTS.includes(district)
   })
   const [customTaluk, setCustomTaluk] = useState(() => {
-    const state = draft?.details?.state || 'Karnataka'
+    const state = startState
     const district = draft?.details?.district ?? ''
     const taluk = draft?.details?.taluk ?? ''
     return state === 'Karnataka' && !!taluk && !(KARNATAKA_TALUKS[district] ?? []).includes(taluk)
@@ -81,29 +95,84 @@ export default function Survey({
   const [answers, setAnswers] = useState<Answers>(draft?.answers ?? {})
   const [closing, setClosing] = useState<Closing>(draft?.closing ?? emptyClosing())
   const [saved, setSaved] = useState<Call | null>(null)
+  const [followUpOf, setFollowUpOf] = useState<FollowUpSource | null>(draft?.followUpOf ?? null)
+  const [previous, setPrevious] = useState<PreviousCall | null>(null)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   const isDesktop = useIsDesktop()
-  const answeredCount = PARTS.filter((p) => partComplete(p, answers[p.id])).length
+  const answeredCount = parts.filter((p) => partComplete(p, answers[p.id])).length
 
   // Keep the half-finished call on the phone so a dropped call or closed tab loses nothing.
   useEffect(() => {
-    if (!saved) onDraft({ step, details, answers, closing })
-  }, [saved, step, details, answers, closing, onDraft])
+    if (!saved) onDraft({ step, details, answers, closing, followUpOf, session: sessionRef, parts: sessionRef ? parts : undefined })
+  }, [saved, step, details, answers, closing, followUpOf, sessionRef, parts, onDraft])
+
+  // When a hospital is chosen, look for its last submitted survey so the caller can update it.
+  const lookupHospital = details.hospital.trim()
+  const lookupState = details.state
+  const lookupDistrict = details.district.trim()
+  const sessionId = session?.id
+  useEffect(() => {
+    if (!findPrevious || !sessionId || step !== 0 || lookupHospital.length < 3) return
+    let active = true
+    const timer = window.setTimeout(() => {
+      void findPrevious(sessionId, lookupHospital, lookupState, lookupDistrict).then((found) => {
+        if (active) setPrevious(found)
+      })
+    }, 400)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      setPrevious(null)
+    }
+  }, [findPrevious, sessionId, step, lookupHospital, lookupState, lookupDistrict])
+
+  // A follow-up only counts while the same hospital is selected.
+  const linkedCall =
+    followUpOf && followUpOf.hospital.trim().toLocaleLowerCase() === lookupHospital.toLocaleLowerCase() ? followUpOf : null
+
+  const startFromPrevious = (p: PreviousCall) => {
+    const hasAnswers = Object.keys(answers).length > 0
+    if (hasAnswers && !window.confirm('Replace the answers already entered with the last submitted answers?')) return
+    setAnswers(p.answers)
+    setClosing({ ...emptyClosing(), ...p.closing })
+    setDetails({
+      ...details,
+      spokeTo: details.spokeTo || p.details.spokeTo,
+      designation: details.designation || p.details.designation,
+      phone: details.phone || p.details.phone,
+    })
+    setFollowUpOf({ id: p.id, hospital: p.hospital, calledAt: p.calledAt, percent: p.percent })
+  }
+
+  const cancelFollowUp = () => {
+    if (!window.confirm('Clear the answers copied from the last survey and start blank?')) return
+    setAnswers({})
+    setClosing(emptyClosing())
+    setFollowUpOf(null)
+  }
 
   useEffect(() => {
     window.scrollTo({ top: 0 })
   }, [step, saved])
 
   const goTo = (n: number, a: Answers = answers) => {
-    if (n === summaryStep && !closing.followUp && score(a).rating !== 'Compliant') {
+    if (n === summaryStep && !closing.followUp && score(a, parts).rating !== 'Compliant') {
       setClosing({ ...closing, followUp: inDays(7) })
     }
     setStep(n)
   }
 
   const finish = async (send: boolean) => {
-    const call: Call = { id: uid(), createdAt: new Date().toISOString(), details, answers, closing }
+    const call: Call = {
+      id: uid(),
+      createdAt: new Date().toISOString(),
+      details,
+      answers,
+      closing,
+      ...(linkedCall ? { followUpOf: linkedCall.id } : {}),
+      ...(sessionRef ? { session: sessionRef, parts } : {}),
+    }
     onSave(call)
     onDraft(null)
     setSaved(call)
@@ -128,7 +197,7 @@ export default function Survey({
 
   /* ---------- saved screen ---------- */
   if (saved) {
-    const s = score(saved.answers)
+    const s = score(saved.answers, parts)
     return (
       <div className="mx-auto flex w-full flex-1 flex-col px-5 pb-8 pt-10 lg:max-w-3xl">
         <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100 text-3xl text-emerald-600">
@@ -179,7 +248,7 @@ export default function Survey({
           ← {step === 0 ? 'Home' : 'Back'}
         </button>
         <span className="text-sm font-semibold text-slate-700">
-          {step === 0 ? 'New survey' : step === summaryStep ? 'Review survey' : 'CARE forms'}
+          {step === 0 ? (linkedCall ? 'Follow-up survey' : 'New survey') : step === summaryStep ? 'Review survey' : 'CARE forms'}
         </span>
         <button
           type="button"
@@ -217,13 +286,19 @@ export default function Survey({
         {header}
         <div className="mx-auto grid w-full flex-1 gap-4 px-4 py-5 lg:max-w-4xl lg:grid-cols-2 lg:gap-x-6">
           <div className="lg:col-span-2">
+            {sessionRef && (
+              <p className="mb-2 inline-block rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
+                Session: {sessionRef.name} · {total} question{total === 1 ? '' : 's'}
+              </p>
+            )}
             <h1 className="text-xl font-bold text-slate-900">Who are you calling?</h1>
             <p className="mt-1 text-sm text-slate-600">Start the call, then record the hospital's answers one part at a time.</p>
           </div>
           <Field label="State / Union Territory" required>
             <select
               className={inputCls}
-              value={details.state || 'Karnataka'}
+              value={details.state || defaultState}
+              disabled={stateOptions.length === 1}
               onChange={(e) => {
                 const state = e.target.value
                 const clearHospital =
@@ -240,7 +315,7 @@ export default function Survey({
                 setCustomTaluk(false)
               }}
             >
-              {INDIAN_STATES_AND_UTS.map((state) => <option key={state}>{state}</option>)}
+              {stateOptions.map((state) => <option key={state}>{state}</option>)}
             </select>
           </Field>
           <Field
@@ -297,6 +372,23 @@ export default function Survey({
               {isKarnataka && <option value={OTHER_HOSPITAL_OPTION} label="Other / enter manually" />}
             </datalist>
           </Field>
+          {linkedCall ? (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 lg:col-span-2">
+              <p className="font-semibold">Updating the survey from {linkedCall.calledAt ? fmtDate(linkedCall.calledAt) : 'an earlier date'} ({linkedCall.percent}% filling)</p>
+              <p className="mt-1 text-emerald-800">Its answers are filled in below. Change only what the hospital has improved. This saves as a new survey; the earlier one stays as it was.</p>
+              <button type="button" className="mt-2 text-xs font-semibold text-emerald-800 underline hover:text-emerald-950" onClick={cancelFollowUp}>
+                Start blank instead
+              </button>
+            </div>
+          ) : previous && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 lg:col-span-2">
+              <p className="font-semibold">This hospital was already surveyed{previous.calledAt ? ` on ${fmtDate(previous.calledAt)}` : ''} ({previous.percent}% filling, {previous.rating}).</p>
+              <p className="mt-1 text-amber-800">If the hospital has started filling forms since then, update from the last answers. The earlier survey stays saved unchanged.</p>
+              <button type="button" className="mt-2 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700" onClick={() => startFromPrevious(previous)}>
+                Update from last survey
+              </button>
+            </div>
+          )}
           <div className="block">
             <label className="block">
               <span className="mb-1.5 block text-sm font-medium text-slate-700">District</span>
@@ -418,7 +510,7 @@ export default function Survey({
   /* ---------- steps 1..N: one part per screen on phones, all parts on one page on desktop ---------- */
   if (step <= total) {
     if (isDesktop) {
-      const firstOpen = PARTS.find((p) => !partComplete(p, answers[p.id]))
+      const firstOpen = parts.find((p) => !partComplete(p, answers[p.id]))
       return (
         <>
           {header}
@@ -429,7 +521,7 @@ export default function Survey({
                 For each part, ask: are your doctors and nurses filling this in CARE for ICU patients?
               </p>
             </div>
-            {PARTS.map((part) => {
+            {parts.map((part) => {
               const a = answers[part.id]
               const done = partComplete(part, a)
               return (
@@ -488,7 +580,7 @@ export default function Survey({
       )
     }
 
-    const part = PARTS[step - 1]
+    const part = parts[step - 1]
     const a: Answer | undefined = answers[part.id]
     const onChange = (next: Answer, advance: boolean) => {
       const all = { ...answers, [part.id]: next }
@@ -542,8 +634,8 @@ export default function Survey({
   }
 
   /* ---------- summary ---------- */
-  const s = score(answers)
-  const notFilling = PARTS.filter((p) => answers[p.id]?.filling === 'no')
+  const s = score(answers, parts)
+  const notFilling = parts.filter((p) => answers[p.id]?.filling === 'no')
   const upC = <K extends keyof Closing>(k: K, v: Closing[K]) => setClosing({ ...closing, [k]: v })
 
   return (

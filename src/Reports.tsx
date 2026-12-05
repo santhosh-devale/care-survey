@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { PARTS, REASONS } from './data'
+import { REASONS, type Part } from './data'
+import { score } from './lib'
+import { QUESTION_COLUMNS, toParts, type QuestionRow, type SessionRow } from './sessionData'
 import { supabase } from './supabase'
 import { describeError } from './sync'
-import type { Rating, UserPermissions } from './types'
+import type { Answers, Rating, UserPermissions } from './types'
 import { INDIAN_STATES_AND_UTS, KARNATAKA_DISTRICTS, KARNATAKA_TALUKS } from './locations'
 import { Card, RatingBadge } from './ui'
 
@@ -22,6 +24,7 @@ interface CallRow {
   taluk: string | null
   called_at: string | null
   created_by: string
+  session_id: string | null
   caller_name: string
   caller_role: string
   spoke_to: string
@@ -42,8 +45,21 @@ const PAGE_SIZE = 500
 const barColor = (pct: number) => (pct >= 80 ? 'bg-emerald-500' : pct >= 50 ? 'bg-amber-500' : 'bg-rose-500')
 const escapeCsv = (value: string | number | boolean | null) => `"${String(value ?? '').replace(/"/g, '""')}"`
 
-function downloadRows(rows: CallRow[]) {
+type SessionWithQuestions = SessionRow & { session_questions: QuestionRow[] }
+
+/** Re-scores a call from its stored answers, counting only the session's current (visible) questions. */
+function rescore(row: CallRow, parts: Part[]): CallRow {
+  const answers: Answers = {}
+  for (const a of row.call_answers) {
+    answers[a.part_id] = a.filling ? { filling: 'yes' } : { filling: 'no', reason: a.reason_code ?? undefined }
+  }
+  const s = score(answers, parts)
+  return { ...row, percent: s.percent, rating: s.rating, overall_result: s.result }
+}
+
+function downloadRows(rows: CallRow[], parts: Part[], sessionName: string) {
   const columns = [
+    'Session',
     'Survey date',
     'Hospital',
     'State',
@@ -62,7 +78,7 @@ function downloadRows(rows: CallRow[]) {
     'Help needed for',
     'Follow-up date',
     'Call remarks',
-    ...PARTS.flatMap((part) => [
+    ...parts.flatMap((part) => [
       `${part.num} ${part.title}`,
       ...(part.followUps ?? []).map((f) => `${part.num} ${f.label}`),
       `${part.num} reason`,
@@ -72,6 +88,7 @@ function downloadRows(rows: CallRow[]) {
   const lines = rows.map((row) => {
     const answers = new Map(row.call_answers.map((answer) => [answer.part_id, answer]))
     const values: (string | number | boolean | null)[] = [
+      sessionName,
       row.called_at,
       row.hospital,
       row.state,
@@ -91,7 +108,7 @@ function downloadRows(rows: CallRow[]) {
       row.follow_up,
       row.remarks,
     ]
-    for (const part of PARTS) {
+    for (const part of parts) {
       const answer = answers.get(part.id)
       values.push(answer ? (answer.filling ? 'Yes' : 'No') : '')
       for (const f of part.followUps ?? []) values.push(answer?.details?.[f.id] ?? '')
@@ -104,7 +121,8 @@ function downloadRows(rows: CallRow[]) {
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
   const anchor = document.createElement('a')
   anchor.href = url
-  anchor.download = `care-survey-report-${new Date().toLocaleDateString('en-CA')}.csv`
+  const slug = sessionName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  anchor.download = `care-survey-${slug || 'report'}-${new Date().toLocaleDateString('en-CA')}.csv`
   document.body.appendChild(anchor)
   anchor.click()
   anchor.remove()
@@ -118,7 +136,9 @@ export default function Reports({
   onBack: () => void
   permissions: UserPermissions
 }) {
-  const [rows, setRows] = useState<CallRow[] | null>(null)
+  const [allRows, setAllRows] = useState<CallRow[] | null>(null)
+  const [sessions, setSessions] = useState<SessionWithQuestions[]>([])
+  const [sessionId, setSessionId] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [state, setState] = useState('')
@@ -131,30 +151,48 @@ export default function Reports({
 
   const load = useCallback(async () => {
     if (!supabase) return
-    const allRows: CallRow[] = []
+    const fetched: CallRow[] = []
+
+    const { data: sessionData, error: sessionError } = await supabase
+      .from('survey_sessions')
+      .select(`id, name, description, status, questions_locked, started_at, ended_at, created_at, session_questions(${QUESTION_COLUMNS})`)
+      .order('created_at', { ascending: false })
+    if (sessionError) {
+      setError(describeError(sessionError))
+      setAllRows(null)
+      setLoading(false)
+      return
+    }
+    const sessionList = (sessionData ?? []) as unknown as SessionWithQuestions[]
+    setSessions(sessionList)
+    setSessionId((current) =>
+      sessionList.some((item) => item.id === current)
+        ? current
+        : (sessionList.find((item) => item.status === 'running') ?? sessionList[0])?.id ?? '',
+    )
 
     for (let offset = 0; ; offset += PAGE_SIZE) {
       const { data, error: queryError } = await supabase
         .from('hospital_calls')
-        .select('id, created_by, hospital, state, district, taluk, called_at, caller_name, caller_role, spoke_to, designation, phone, rating, percent, overall_result, responsible, help_needed, help_for, follow_up, remarks, call_answers(part_id, filling, reason_code, remarks, details)')
+        .select('id, created_by, session_id, hospital, state, district, taluk, called_at, caller_name, caller_role, spoke_to, designation, phone, rating, percent, overall_result, responsible, help_needed, help_for, follow_up, remarks, call_answers(part_id, filling, reason_code, remarks, details)')
         .order('called_at', { ascending: false, nullsFirst: false })
         .order('id', { ascending: true })
         .range(offset, offset + PAGE_SIZE - 1)
 
       if (queryError) {
         setError(describeError(queryError))
-        setRows(null)
+        setAllRows(null)
         setLoading(false)
         return
       }
 
       const batch = (data ?? []) as unknown as CallRow[]
-      allRows.push(...batch)
+      fetched.push(...batch)
       if (batch.length < PAGE_SIZE) break
     }
 
     setError('')
-    setRows(allRows)
+    setAllRows(fetched)
     setLoading(false)
   }, [])
 
@@ -162,26 +200,38 @@ export default function Reports({
     void load()
   }, [load])
 
+  // Everything below looks at one session at a time, scored on that session's current questions.
+  const session = sessions.find((item) => item.id === sessionId) ?? null
+  const parts = useMemo(() => toParts(session?.session_questions ?? []), [session])
+  const rows = useMemo(
+    () => (allRows ? allRows.filter((row) => row.session_id === sessionId).map((row) => rescore(row, parts)) : null),
+    [allRows, sessionId, parts],
+  )
+
+  // A state admin only ever gets their own state's surveys from the database; offer only those states.
+  const myStates = permissions.states
+  const stateChoices: readonly string[] = myStates.length ? myStates : INDIAN_STATES_AND_UTS
+  const karnatakaAllowed = stateChoices.includes('Karnataka')
   const states = useMemo(
     () => Array.from(new Set([
-      ...INDIAN_STATES_AND_UTS,
+      ...stateChoices,
       ...(rows ?? []).map((row) => (row.state ?? '').trim()).filter(Boolean),
     ])).sort(),
-    [rows],
+    [rows, stateChoices],
   )
   const districts = useMemo(
     () => Array.from(new Set([
-      ...(!state || state === 'Karnataka' ? KARNATAKA_DISTRICTS : []),
+      ...((!state && karnatakaAllowed) || state === 'Karnataka' ? KARNATAKA_DISTRICTS : []),
       ...(rows ?? [])
         .filter((row) => !state || (row.state ?? '').trim() === state)
         .map((row) => (row.district ?? '').trim())
         .filter(Boolean),
     ])).sort(),
-    [rows, state],
+    [rows, state, karnatakaAllowed],
   )
   const taluks = useMemo(
     () => Array.from(new Set([
-      ...(!state || state === 'Karnataka'
+      ...((!state && karnatakaAllowed) || state === 'Karnataka'
         ? (district ? KARNATAKA_TALUKS[district] ?? [] : Object.values(KARNATAKA_TALUKS).flat())
         : []),
       ...(rows ?? [])
@@ -189,7 +239,7 @@ export default function Reports({
         .map((row) => (row.taluk ?? '').trim())
         .filter(Boolean),
     ])).sort(),
-    [rows, state, district],
+    [rows, state, district, karnatakaAllowed],
   )
 
   const enteredByOptions = useMemo(() => {
@@ -229,7 +279,7 @@ export default function Reports({
     const ratings: Record<Rating, number> = { Compliant: 0, 'Needs follow-up': 0, Escalate: 0 }
     for (const row of latest) ratings[row.rating]++
 
-    const parts = PARTS.map((part) => {
+    const partStats = parts.map((part) => {
       let yes = 0
       let no = 0
       for (const row of latest) {
@@ -283,8 +333,8 @@ export default function Reports({
       (a, b) => statusOrder[a.rating] - statusOrder[b.rating] || a.percent - b.percent || a.hospital.localeCompare(b.hospital),
     )
     const average = latest.length ? Math.round(latest.reduce((sum, row) => sum + row.percent, 0) / latest.length) : 0
-    return { calls: inScope, latest, ratings, parts, reasons, followUps, trends, hospitals, average }
-  }, [rows, state, district, taluk, enteredBy, hospitalSearch, startDate, endDate])
+    return { calls: inScope, latest, ratings, parts: partStats, reasons, followUps, trends, hospitals, average }
+  }, [rows, parts, state, district, taluk, enteredBy, hospitalSearch, startDate, endDate])
 
   const [today] = useState(() => new Date().toLocaleDateString('en-CA'))
   const maxReason = Math.max(1, ...report.reasons.map((reason) => reason.n))
@@ -317,21 +367,23 @@ export default function Reports({
             <p className="text-sm font-semibold text-emerald-800">{canReadDashboard ? 'Performance overview' : 'Data tools'}</p>
             <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">{canReadDashboard ? 'Hospital analytics' : 'Export survey data'}</h1>
             <p className="mt-2 text-sm leading-6 text-slate-600">
-              {canReadDashboard ? 'Spot low-compliance areas, follow-ups, and repeated problems across India.' : 'Download survey records for analysis.'}
+              {canReadDashboard
+                ? `Spot low-compliance areas, follow-ups, and repeated problems ${myStates.length ? `in ${myStates.join(', ')}` : 'across India'}.`
+                : `Download survey records${myStates.length ? ` for ${myStates.join(', ')}` : ''}.`}
             </p>
           </div>
           {permissions.can_export && (
-            <button type="button" onClick={() => downloadRows(report.calls)} disabled={!report.calls.length || loading} className="inline-flex items-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-900 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-200 disabled:opacity-50">
+            <button type="button" onClick={() => downloadRows(report.calls, parts, session?.name ?? '')} disabled={!report.calls.length || loading} className="inline-flex items-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-900 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-200 disabled:opacity-50">
               <span aria-hidden="true">↓</span> Export {report.calls.length} calls
             </button>
           )}
         </div>
 
         {error && !loading && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700">Could not load survey data: {error}.</p>}
-        {!rows && !error && <p className="py-10 text-center text-sm text-slate-500">Loading survey data…</p>}
-        {rows && rows.length === 0 && <p className="py-10 text-center text-sm text-slate-500">No calls in the database yet. Submitted surveys will appear here.</p>}
+        {!allRows && !error && <p className="py-10 text-center text-sm text-slate-500">Loading survey data…</p>}
+        {allRows && sessions.length === 0 && <p className="py-10 text-center text-sm text-slate-500">No survey sessions yet. An admin can create one from Survey sessions on the home page.</p>}
 
-        {rows && rows.length > 0 && (
+        {rows && sessions.length > 0 && (
           <>
             <Card className="p-4! sm:p-5!">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -345,7 +397,17 @@ export default function Reports({
                   </button>
                 )}
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-7">
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <label className="text-xs font-semibold text-slate-600">
+                  Survey session
+                  <select className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm font-normal text-slate-900 outline-none transition focus:border-emerald-600 focus:bg-white focus:ring-4 focus:ring-emerald-100" value={sessionId} onChange={(event) => setSessionId(event.target.value)}>
+                    {sessions.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name}{item.status === 'running' ? ' (running)' : item.status === 'ended' ? ' (ended)' : ' (not started)'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 {canReadDashboard && (
                   <label className="text-xs font-semibold text-slate-600">
                     Hospital
@@ -399,7 +461,9 @@ export default function Reports({
               </div>
             </Card>
 
-            {canReadDashboard && (
+            {rows.length === 0 && <p className="py-10 text-center text-sm text-slate-500">No surveys in this session yet. Submitted surveys will appear here.</p>}
+
+            {canReadDashboard && rows.length > 0 && (
               <>
                 <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
                   {[

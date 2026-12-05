@@ -1,4 +1,4 @@
-import { PARTS, REASONS } from './data'
+import { PARTS, REASONS, type Part } from './data'
 import type { Answers, Call, CallerRole, Closing, Details, Rating, Result, Score } from './types'
 
 /* ---------- small helpers ---------- */
@@ -52,11 +52,16 @@ export function reasonText(code?: string): string {
 
 /* ---------- scoring ---------- */
 
-export function score(answers: Answers): Score {
+/** The questions a call was asked: its own snapshot, or the original fixed parts for older calls. */
+export function callParts(call: { parts?: Part[] }): Part[] {
+  return call.parts?.length ? call.parts : PARTS
+}
+
+export function score(answers: Answers, parts: Part[] = PARTS): Score {
   let yes = 0
   let no = 0
   let exempt = 0
-  for (const p of PARTS) {
+  for (const p of parts) {
     const a = answers[p.id]
     if (!a) continue
     if (a.filling === 'yes') yes++
@@ -73,10 +78,12 @@ export function score(answers: Answers): Score {
 /* ---------- export: one flat row per call ---------- */
 
 export function toRow(call: Call): Record<string, string | number> {
-  const s = score(call.answers)
+  const parts = callParts(call)
+  const s = score(call.answers, parts)
   const d = call.details
   const row: Record<string, string | number> = {
     'Call ID': call.id,
+    Session: call.session?.name ?? '',
     'Saved at': call.createdAt,
     'Call date/time': d.callAt,
     Caller: d.caller,
@@ -90,7 +97,7 @@ export function toRow(call: Call): Record<string, string | number> {
     Phone: d.phone,
   }
   const notes: string[] = []
-  for (const p of PARTS) {
+  for (const p of parts) {
     const a = call.answers[p.id]
     row[`${p.num} ${p.title}`] = a ? (a.filling === 'yes' ? 'Yes' : 'No') : ''
     row[`${p.num} Reason`] = a?.filling === 'no' ? reasonText(a.reason) : ''
@@ -115,7 +122,8 @@ export function toRow(call: Call): Record<string, string | number> {
 
 /** The JSON sent to the Supabase submit_call function (see supabase/schema.sql). */
 export function toSubmitPayload(call: Call) {
-  const s = score(call.answers)
+  const parts = callParts(call)
+  const s = score(call.answers, parts)
   const d = call.details
   const c = call.closing
   const when = new Date(d.callAt)
@@ -141,7 +149,9 @@ export function toSubmitPayload(call: Call) {
     help_for: c.helpFor,
     follow_up: c.followUp,
     remarks: c.remarks,
-    answers: PARTS.flatMap((p) => {
+    follow_up_of: call.followUpOf ?? '',
+    session_id: call.session?.id ?? '',
+    answers: parts.flatMap((p) => {
       const a = call.answers[p.id]
       if (!a) return []
       return [
@@ -166,7 +176,8 @@ function csvCell(v: string | number): string {
 export function toCsv(calls: Call[]): string {
   if (!calls.length) return ''
   const rows = calls.map(toRow)
-  const keys = Object.keys(rows[0])
+  // Calls from different sessions have different questions, so take every column any row has.
+  const keys = Array.from(new Set(rows.flatMap((r) => Object.keys(r))))
   const lines = [keys.map(csvCell).join(',')]
   for (const r of rows) lines.push(keys.map((k) => csvCell(r[k] ?? '')).join(','))
   return '﻿' + lines.join('\r\n') // BOM so Excel reads UTF-8 correctly
@@ -187,7 +198,8 @@ export function downloadCsv(calls: Call[]): void {
 /* ---------- share text (for WhatsApp) ---------- */
 
 export function summaryText(call: Call): string {
-  const s = score(call.answers)
+  const parts = callParts(call)
+  const s = score(call.answers, parts)
   const d = call.details
   const location = [d.taluk, d.district, d.state || 'Karnataka'].filter(Boolean).join(', ')
   const lines = [
@@ -196,14 +208,14 @@ export function summaryText(call: Call): string {
     `Spoke to: ${d.spokeTo}${d.designation ? ' (' + d.designation + ')' : ''}`,
     `Result: ${s.result} | ${s.yes}/${s.applicable} parts filling (${s.percent}%) | ${s.rating}`,
   ]
-  for (const p of PARTS) {
+  for (const p of parts) {
     const a = call.answers[p.id]
     if (a?.filling !== 'yes') continue
     for (const f of p.followUps ?? []) {
       if (a.details?.[f.id]) lines.push(`${p.num} ${f.label}: ${a.details[f.id]}`)
     }
   }
-  const no = PARTS.filter((p) => call.answers[p.id]?.filling === 'no')
+  const no = parts.filter((p) => call.answers[p.id]?.filling === 'no')
   if (no.length) {
     lines.push('', 'Not filling:')
     for (const p of no) {

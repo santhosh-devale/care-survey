@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
+import { INDIAN_STATES_AND_UTS } from './locations'
 import { supabase } from './supabase'
 import { describeError } from './sync'
 import type { UserPermissionRow, UserPermissions } from './types'
 import { btnGhost, btnPrimary, Card, inputCls } from './ui'
 
-const PERMISSIONS: { key: keyof UserPermissions; label: string }[] = [
+type Flag = Exclude<keyof UserPermissions, 'states'>
+
+const PERMISSIONS: { key: Flag; label: string }[] = [
   { key: 'can_submit_surveys', label: 'Submit surveys' },
   { key: 'can_view_reports', label: 'View dashboard' },
   { key: 'can_export', label: 'Export data' },
@@ -16,19 +19,33 @@ const EMPTY: UserPermissions = {
   can_view_reports: false,
   can_export: false,
   can_manage_users: false,
+  states: [],
+}
+
+/** What a user is, in words, for the list. */
+function roleLabel(p: UserPermissions): string {
+  const where = p.states.length ? p.states.join(', ') : 'All states'
+  if (p.can_manage_users) return p.states.length ? `State admin · ${where}` : 'Super admin · All states'
+  return where
 }
 
 export default function UserAccess({
   onBack,
   onPermissionsChanged,
+  myStates,
 }: {
   onBack: () => void
   onPermissionsChanged: () => void
+  /** The signed-in admin's states; empty for a super admin. */
+  myStates: string[]
 }) {
+  const isSuper = myStates.length === 0
+  const stateChoices: readonly string[] = isSuper ? INDIAN_STATES_AND_UTS : myStates
+  const blank = (): UserPermissions => ({ ...EMPTY, states: isSuper || myStates.length !== 1 ? [] : [...myStates] })
   const [users, setUsers] = useState<UserPermissionRow[]>([])
   const [drafts, setDrafts] = useState<Record<string, UserPermissions>>({})
   const [email, setEmail] = useState('')
-  const [newPermissions, setNewPermissions] = useState<UserPermissions>({ ...EMPTY })
+  const [newPermissions, setNewPermissions] = useState<UserPermissions>(blank)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -38,19 +55,20 @@ export default function UserAccess({
     if (!supabase) return
     const { data, error: queryError } = await supabase
       .from('user_permissions')
-      .select('user_id, email, can_submit_surveys, can_view_reports, can_export, can_manage_users, updated_at')
+      .select('user_id, email, can_submit_surveys, can_view_reports, can_export, can_manage_users, states, updated_at')
       .order('email')
     if (queryError) {
       setError(describeError(queryError))
     } else {
       setError('')
-      const rows = (data ?? []) as UserPermissionRow[]
+      const rows = ((data ?? []) as UserPermissionRow[]).map((row) => ({ ...row, states: row.states ?? [] }))
       setUsers(rows)
       setDrafts(Object.fromEntries(rows.map((user) => [user.user_id, {
         can_submit_surveys: user.can_submit_surveys,
         can_view_reports: user.can_view_reports,
         can_export: user.can_export,
         can_manage_users: user.can_manage_users,
+        states: user.states,
       }])))
     }
     setLoading(false)
@@ -71,13 +89,14 @@ export default function UserAccess({
       allow_view_reports: permissions.can_view_reports,
       allow_export: permissions.can_export,
       allow_manage_users: permissions.can_manage_users,
+      target_states: permissions.states,
     })
     if (saveError) {
       setError(saveError.message)
     } else {
       setMessage(`Permissions saved for ${targetEmail}.`)
       setEmail('')
-      setNewPermissions({ ...EMPTY })
+      setNewPermissions(blank())
       await loadUsers()
       onPermissionsChanged()
     }
@@ -87,7 +106,7 @@ export default function UserAccess({
   const toggle = (
     current: UserPermissions,
     update: (next: UserPermissions) => void,
-    permission: keyof UserPermissions,
+    permission: Flag,
   ) => (
     <label key={permission} className="flex items-center gap-2 text-sm text-slate-700">
       <input
@@ -119,7 +138,12 @@ export default function UserAccess({
         <div>
           <p className="text-sm font-semibold text-emerald-800">Administration</p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">Manage team access</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">Give each team member only the tools they need. Accounts are created in Supabase; permissions are managed here.</p>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">Give each team member only the tools they need, for the states they work in. Accounts are created in Supabase; permissions are managed here.</p>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-slate-500">
+            {isSuper
+              ? 'Leave States empty for someone who works across all states. "Manage users" with all states makes a super admin; with one or more states it makes a state admin.'
+              : `You can manage users of ${myStates.join(', ')} only. Users you add get "Manage users" as a state admin for your state(s).`}
+          </p>
         </div>
 
         {error && <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{error}</p>}
@@ -141,10 +165,13 @@ export default function UserAccess({
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               {PERMISSIONS.map(({ key }) => toggle(newPermissions, setNewPermissions, key))}
             </div>
+            <div className="lg:col-span-3 lg:row-start-2">
+              <StatesPicker value={newPermissions.states} choices={stateChoices} allowAll={isSuper} onChange={(states) => setNewPermissions({ ...newPermissions, states })} />
+            </div>
             <button
               type="button"
               className={btnPrimary}
-              disabled={!email.trim() || busy !== null}
+              disabled={!email.trim() || busy !== null || (!isSuper && newPermissions.states.length === 0)}
               onClick={() => void savePermissions(email.trim(), newPermissions, 'new-user')}
             >
               {busy === 'new-user' ? 'Saving…' : 'Save access'}
@@ -173,6 +200,7 @@ export default function UserAccess({
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <p className="font-semibold text-slate-900">{user.email}</p>
+                        <p className="text-xs font-medium text-slate-600">{roleLabel(user)}</p>
                         <p className="text-xs text-slate-500">Updated {new Date(user.updated_at).toLocaleString()}</p>
                       </div>
                       <button
@@ -187,6 +215,9 @@ export default function UserAccess({
                     <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                       {PERMISSIONS.map(({ key }) => toggle(current, update, key))}
                     </div>
+                    <div className="mt-4">
+                      <StatesPicker value={current.states} choices={stateChoices} allowAll={isSuper} onChange={(states) => update({ ...current, states })} />
+                    </div>
                   </Card>
                 )
               })}
@@ -195,5 +226,54 @@ export default function UserAccess({
         </section>
       </main>
     </>
+  )
+}
+
+/** Chips for the chosen states plus a list to add another. Empty = all states (super admin only). */
+function StatesPicker({
+  value,
+  choices,
+  allowAll,
+  onChange,
+}: {
+  value: string[]
+  choices: readonly string[]
+  allowAll: boolean
+  onChange: (states: string[]) => void
+}) {
+  const remaining = choices.filter((state) => !value.includes(state))
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm font-medium text-slate-700">States:</span>
+      {value.length === 0 && (
+        <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${allowAll ? 'bg-slate-100 text-slate-700' : 'bg-rose-50 text-rose-700'}`}>
+          {allowAll ? 'All states' : 'Choose at least one state'}
+        </span>
+      )}
+      {value.map((state) => (
+        <span key={state} className="inline-flex items-center gap-1 rounded-full bg-sky-100 py-1 pl-2.5 pr-1 text-xs font-semibold text-sky-800">
+          {state}
+          <button
+            type="button"
+            className="flex h-4 w-4 items-center justify-center rounded-full hover:bg-sky-200"
+            aria-label={`Remove ${state}`}
+            onClick={() => onChange(value.filter((item) => item !== state))}
+          >
+            ×
+          </button>
+        </span>
+      ))}
+      {remaining.length > 0 && (
+        <select
+          className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
+          value=""
+          onChange={(event) => event.target.value && onChange([...value, event.target.value].sort())}
+          aria-label="Add a state"
+        >
+          <option value="">+ Add state</option>
+          {remaining.map((state) => <option key={state}>{state}</option>)}
+        </select>
+      )}
+    </div>
   )
 }

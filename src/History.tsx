@@ -1,6 +1,5 @@
 import { useState } from 'react'
-import { PARTS } from './data'
-import { downloadCsv, fmtDate, reasonText, score, summaryText } from './lib'
+import { callParts, downloadCsv, fmtDate, reasonText, score, summaryText } from './lib'
 import type { Call, SyncTarget } from './types'
 import { btnGhost, btnPrimary, Card, RatingBadge, TARGET_LABEL } from './ui'
 
@@ -79,9 +78,10 @@ export default function History({ calls, target, onSync, onBack, onDelete, onSen
 
         <div className="space-y-2">
           {calls.map((c) => {
-            const s = score(c.answers)
+            const parts = callParts(c)
+            const s = score(c.answers, parts)
             const open = openId === c.id
-            const no = PARTS.filter((p) => c.answers[p.id]?.filling === 'no')
+            const no = parts.filter((p) => c.answers[p.id]?.filling === 'no')
             return (
               <Card key={c.id} className="p-0! overflow-hidden">
                 <button type="button" className="flex w-full items-center justify-between gap-3 p-3 text-left" onClick={() => setOpenId(open ? null : c.id)}>
@@ -92,7 +92,9 @@ export default function History({ calls, target, onSync, onBack, onDelete, onSen
                       {' · '}
                       {fmtDate(c.details.callAt)}
                     </p>
-                    <p className="mt-0.5 text-xs text-slate-400">{c.sentAt ? 'Sent' : 'Only on this phone'}</p>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {c.session ? `${c.session.name} · ` : ''}{c.sentAt ? 'Sent' : 'Only on this phone'}
+                    </p>
                   </div>
                   <div className="flex shrink-0 flex-col items-end gap-1">
                     <RatingBadge rating={s.rating} />
